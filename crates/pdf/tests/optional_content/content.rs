@@ -374,11 +374,10 @@ fn expressions_that_share_operands_are_each_read_once() {
 }
 
 /// Objects that hold only a reference stand for the expression they name: a chain of levels, each
-/// with 8 aliases of the next, is evaluated as the expression at its end. That it is read once per
-/// array, not per alias, is pinned in `ocg.rs`.
+/// with 8 aliases of the next, is evaluated as the expression at its end.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-fn expressions_reached_through_aliases_are_each_read_once() {
+fn an_expression_reached_through_aliases_decides() {
     const LEVELS: usize = 30;
     const ALIASES: usize = 8;
     let first = |level: usize| 9 + level * (ALIASES + 1);
