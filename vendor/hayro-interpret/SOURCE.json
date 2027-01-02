@@ -230,7 +230,7 @@
       "path": "src/font/cid.rs",
       "source_sha256": "c1dbe7fe5b7f7092d97b84063008df54aebf87db4ba1fdb3a179fab9fe6674b8",
       "source_git_blob": "b99dcbc116ca1169df3a229eafd05ee5b9204626",
-      "sha256": "1dc60e21d08485877088c703abdd53f81de9a8579d727446bbef0b63f8b23385"
+      "sha256": "24a553a4753f7ece361d6ae5ef3c376dac0f63a3d2ce48604469650c9a10c419"
     },
     {
       "path": "src/font/fallback_query_tests.rs",
@@ -308,7 +308,7 @@
       "path": "src/font/mod.rs",
       "source_sha256": "7e6411927d91205ca76c6b59f9d737cd1104d066f8cfcc0a87f481016ef30313",
       "source_git_blob": "7c8c8d086d59139df791cdb6952506473ec4b5a7",
-      "sha256": "edaa77c604b0cd746d38f73d353fe647c94434e46ff0eaa02266399315993c7f"
+      "sha256": "4b556b0278c54b06182f81b5481268e498d7acdd7a736a118bc1770ce2e20041"
     },
     {
       "path": "src/font/outline.rs",

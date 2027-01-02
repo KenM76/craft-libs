@@ -1,10 +1,10 @@
-//! A TrueType CIDFont the PDF doesn't embed, named after a standard font (Arial, Times New Roman)
-//! and with `Identity` CIDs or a producer's own, numbers its glyphs as the named font does. When
-//! the font resolver has that font, its glyph at the CID is drawn; before, a standard font stood in
-//! and drew Vietnamese letters past its own glyphs blank or as other letters.
+//! An Arial or a Times New Roman that the PDF doesn't embed, as a TrueType CIDFont with `Identity`
+//! CIDs or a producer's own, numbers its glyphs as the named font does. When the font resolver has
+//! that font, its glyph at the CID is drawn; otherwise a standard font stands in, whose own glyphs
+//! don't reach the Vietnamese letters. Under any other name, the text tells the glyph.
 //!
-//! The named font is the fonts-build fixture `Tiny-glyf.ttf` with its `name` table rewritten to
-//! call it Arial, built in memory.
+//! The named font is the fonts-build fixture `Tiny-glyf.ttf` with its `name` table rewritten in
+//! memory.
 
 use super::vertical_forms::{u16s, with_table};
 use craft_pdf::interpret::font::{FontData, FontQuery, Glyph};
@@ -13,17 +13,18 @@ use craft_pdf::interpret::{
     TransformExt,
 };
 use kurbo::{Affine, BezPath, Rect, Shape as _};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const TINY_GLYF: &[u8] = include_bytes!("../../../fonts-build/tests/fixture/subset/Tiny-glyf.ttf");
 
-/// Each glyph drawn: its index, and whether it came from `face`; and the width of its outline and
-/// the key it is cached under.
+/// Each glyph drawn: its index, and whether it came from `face`; the width of its outline and the
+/// key it is cached under; and the names the resolver was asked for.
 struct Drawn<'f> {
     face: &'f [u8],
     glyphs: Vec<(u32, bool)>,
     widths: Vec<f64>,
     keys: Vec<u128>,
+    asked: Vec<String>,
 }
 
 impl Device<'_> for Drawn<'_> {
@@ -51,11 +52,11 @@ fn glyph(c: char) -> u16 {
     face.glyph_index(c).unwrap_or_else(|| panic!("the fixture covers {c:?}")).0
 }
 
-/// A `name` table giving `family` as the family, full and PostScript name (Windows, Unicode BMP,
-/// US English).
-fn name_table(family: &str, postscript: &str) -> Vec<u8> {
+/// A `name` table giving the `family`, `full` and `postscript` names (Windows, Unicode BMP, US
+/// English).
+fn name_table(family: &str, full: &str, postscript: &str) -> Vec<u8> {
     let strings: Vec<(u16, Vec<u8>)> =
-        [(1, family), (4, family), (6, postscript)].into_iter().map(|(id, s)| (id, s.encode_utf16().flat_map(u16::to_be_bytes).collect())).collect();
+        [(1, family), (4, full), (6, postscript)].into_iter().map(|(id, s)| (id, s.encode_utf16().flat_map(u16::to_be_bytes).collect())).collect();
     let count = u16::try_from(strings.len()).unwrap();
     let mut records = u16s(&[0, count, 6 + 12 * count]);
     let mut data = Vec::new();
@@ -119,18 +120,27 @@ fn drawn_in(pdf: &[u8], named: Option<&[u8]>, face: &[u8]) -> Vec<(u32, bool)> {
 /// [`drawn_in`] with the other settings of `settings`, such as its CMap resolver.
 fn drawn_with<'f>(pdf: &[u8], named: Option<&[u8]>, face: &'f [u8], settings: &InterpreterSettings) -> Drawn<'f> {
     let named: Option<FontData> = named.map(|f| Arc::new(f.to_vec()) as FontData);
-    let resolver = move |query: &FontQuery| match (query, &named) {
-        (FontQuery::Fallback(_), Some(named)) => Some((named.clone(), 0)),
-        (FontQuery::Fallback(query), None) => Some(query.pick_standard_font().get_font_data()),
-        (FontQuery::Standard(standard), _) => Some(standard.get_font_data()),
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asks = Arc::clone(&asked);
+    let resolver = move |query: &FontQuery| {
+        asks.lock().unwrap().push(match query {
+            FontQuery::Fallback(query) => query.post_script_name.clone().unwrap_or_default(),
+            FontQuery::Standard(standard) => standard.postscript_name().to_owned(),
+        });
+        match (query, &named) {
+            (FontQuery::Fallback(_), Some(named)) => Some((named.clone(), 0)),
+            (FontQuery::Fallback(query), None) => Some(query.pick_standard_font().get_font_data()),
+            (FontQuery::Standard(standard), _) => Some(standard.get_font_data()),
+        }
     };
     let settings = InterpreterSettings { font_resolver: Arc::new(resolver), ..settings.clone() };
     let pdf = craft_pdf::open_slice(pdf, None).unwrap();
     let page = &pdf.pages()[0];
     let cache = InterpreterCache::new();
     let mut context = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0.0, 0.0, 100.0, 100.0), &cache, page.xref(), settings);
-    let mut device = Drawn { face, glyphs: Vec::new(), widths: Vec::new(), keys: Vec::new() };
+    let mut device = Drawn { face, glyphs: Vec::new(), widths: Vec::new(), keys: Vec::new(), asked: Vec::new() };
     craft_pdf::interpret_page(page, &mut context, &mut device).unwrap();
+    device.asked.clone_from(&asked.lock().unwrap());
     device
 }
 
@@ -143,7 +153,7 @@ fn changed(page: &[u8], from: &str, to: &str) -> Vec<u8> {
 
 /// The fixture, named Arial.
 fn arial() -> Vec<u8> {
-    with_table(TINY_GLYF, b"name", Some(&name_table("Arial", "ArialMT")))
+    with_table(TINY_GLYF, b"name", Some(&name_table("Arial", "Arial", "ArialMT")))
 }
 
 /// The fixture, named Arial and made bold: `OS/2` weight class 700 and the bold selection bit.
@@ -156,14 +166,20 @@ fn arial_italic() -> Vec<u8> {
     arial_styled("Arial-ItalicMT", 400, 0x0001)
 }
 
-/// The fixture with PostScript name `postscript` (family Arial), `OS/2` weight class `weight` and
-/// `fsSelection` `selection`.
+/// The fixture with PostScript name `postscript` (family and full name Arial), `OS/2` weight class
+/// `weight` and `fsSelection` `selection`.
 fn arial_styled(postscript: &str, weight: u16, selection: u16) -> Vec<u8> {
+    styled(&name_table("Arial", "Arial", postscript), weight, selection)
+}
+
+/// The fixture with the `name` table `names`, `OS/2` weight class `weight` and `fsSelection`
+/// `selection`.
+fn styled(names: &[u8], weight: u16, selection: u16) -> Vec<u8> {
     let face = ttf_parser::Face::parse(TINY_GLYF, 0).unwrap();
     let mut os2 = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).unwrap().to_vec();
     os2[4..6].copy_from_slice(&weight.to_be_bytes());
     os2[62..64].copy_from_slice(&selection.to_be_bytes());
-    with_table(&with_table(TINY_GLYF, b"name", Some(&name_table("Arial", postscript))), b"OS/2", Some(&os2))
+    with_table(&with_table(TINY_GLYF, b"name", Some(names)), b"OS/2", Some(&os2))
 }
 
 /// With the named font, the CID is its glyph index, whether the CIDs are `Identity` or a
@@ -249,17 +265,46 @@ trailer"
     assert_ne!(drawn.keys[0], drawn.keys[1]);
 }
 
-/// A standard font's own name keeps that font even when the resolver has a face of the name; a font
-/// that a standard font only stands in for is drawn by its own face.
+/// Only an Arial and a Times New Roman are asked for by the descendant's name and drawn by glyph
+/// index. Any other name that a standard font stands for is asked for once, by the Type 0 font's
+/// name, and the face given, whatever its own name, draws the character its text tells.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn a_standard_fonts_own_name_keeps_that_font() {
-    let cid = glyph('A');
-    for (name, named_face) in [("Helvetica", false), ("Courier", false), ("Arial", true), ("TimesNewRoman", true), ("CourierNew", true)] {
-        let face = with_table(TINY_GLYF, b"name", Some(&name_table(name, name)));
-        let drawn = drawn_in(&pdf_named(name, "Adobe", "Identity", cid), Some(&face), &face);
-        let ok = !drawn.is_empty() && drawn.iter().all(|(_, from_face)| *from_face == named_face);
-        assert!(ok, "{name}: {drawn:?}");
+fn only_arial_and_times_new_roman_draw_by_glyph_index() {
+    let bracket = glyph('\u{300C}');
+    let drawn = |name: &str, face: &[u8]| {
+        let drawn = drawn_with(&pdf_named(name, "Adobe", "Identity", bracket), Some(face), face, &InterpreterSettings::default());
+        (drawn.glyphs, drawn.asked)
+    };
+    for name in ["Arial", "ABCDEF+ARIAL", "TimesNewRoman", "Times-New-Roman"] {
+        let own = name.trim_start_matches("ABCDEF+");
+        let face = with_table(TINY_GLYF, b"name", Some(&name_table(own, own, own)));
+        assert_eq!(drawn(name, &face), (vec![(u32::from(bracket), true)], vec![own.to_owned()]), "{name}");
+    }
+    for name in ["Helvetica", "Courier", "CourierNew", "Times-Roman", "MicrosoftSansSerif", "OpenSans", "NotoSansSC-Regular", "ArialUnicodeMS"] {
+        let own = with_table(TINY_GLYF, b"name", Some(&name_table(name, name, name)));
+        for (which, face) in [("its own face", own.as_slice()), ("a stand-in", TINY_GLYF)] {
+            let expected = (vec![(u32::from(glyph('A')), true)], vec![format!("{name}-Identity-H")]);
+            assert_eq!(drawn(name, face), expected, "{name} with {which}");
+        }
+    }
+}
+
+/// A face whose PostScript or full name is the name asked for is that font, even when its weight
+/// class and the words of its name disagree.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_face_is_kept_under_its_own_name_whatever_its_weight() {
+    let bracket = glyph('\u{300C}');
+    let black = styled(&name_table("Arial Black", "Arial Black", "Arial-Black"), 900, 0x0040);
+    let rounded = styled(&name_table("Arial Rounded MT Bold", "Arial Rounded MT Bold", "ArialRoundedMTBold"), 400, 0x0040);
+    let bold = styled(&name_table("Arial", "Arial Bold", "Arial-BoldMT"), 400, 0x0040);
+    let cases = [("Arial-Black", &black), ("ArialRoundedMTBold", &rounded), ("Arial-BoldMT", &bold), ("Arial,Bold", &bold)];
+    for (name, face) in cases {
+        let page = pdf_named(name, "Adobe", "Identity", bracket);
+        for page in [changed(&page, "/Flags 32", "/Flags 32 /FontWeight 700"), page] {
+            assert_eq!(drawn_in(&page, Some(face), face), [(u32::from(bracket), true)], "{name}");
+        }
     }
 }
 
@@ -296,6 +341,7 @@ fn a_styled_name_takes_only_a_face_of_that_style() {
     let cases = [
         ("Arial,Bold", "bold", &bold, true),
         ("Arial,Bold", "regular", &regular, false),
+        ("ArialMT,Bold", "regular", &regular, false),
         ("Arial", "bold", &bold, false),
         ("Arial,Italic", "italic", &italic, true),
         ("Arial,Italic", "regular", &regular, false),
@@ -308,7 +354,8 @@ fn a_styled_name_takes_only_a_face_of_that_style() {
     }
 }
 
-/// A descriptor can ask for the bold or italic face a name doesn't tell.
+/// A descriptor can ask for the bold or italic face a name doesn't tell, and then the regular face
+/// isn't the font, even under its own PostScript name.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn a_descriptor_takes_only_a_face_of_its_style() {
@@ -323,5 +370,7 @@ fn a_descriptor_takes_only_a_face_of_its_style() {
             let ok = !drawn.is_empty() && drawn.iter().all(|(_, from_face)| *from_face == named_face);
             assert!(ok, "{descriptor} with a {which} face: {drawn:?}");
         }
+        let drawn = drawn_in(&changed(&pdf("Adobe", "Identity", glyph('A')), from, descriptor), Some(&regular), &regular);
+        assert!(!drawn.is_empty() && drawn.iter().all(|(_, from_face)| !from_face), "{descriptor} with ArialMT itself: {drawn:?}");
     }
 }

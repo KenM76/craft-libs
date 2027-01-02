@@ -153,21 +153,29 @@ fixture `Tiny-glyf.ttf` as the substitute instead of PdfCraft's bundled Inter. T
 are not in #7665: the UCS-2 CMaps alone decide when a resolver lacks the UTF-16 ones, and a script
 that lists no vertical feature leaves the lookups to `DFLT`, then to every script of the face.
 
-A craft-libs patch, labeled `Craft patch (named CID face)` in code comments, draws a TrueType
-CIDFont (`CIDFontType2`) that the PDF doesn't embed, whose name a standard font stands in for
-(Arial, Times New Roman) and whose CIDs aren't of an Adobe character collection, with the font
-it names when the font resolver has it. The resolver is asked with the `FontQuery::Fallback` of
-craft-libs #6349, which carries the standard font, and this patch names it by the descendant's
-`/BaseFont`. The answer is kept only when one of the face's PostScript, full, family or
-typographic family names is that name and the face is bold and italic as the name or the
-descriptor (`/FontWeight` of 600 or more, the italic flag, a nonzero `/ItalicAngle`) says.
+A craft-libs patch, labeled `Craft patch (named CID face)` in code comments, draws an Arial or a
+Times New Roman that the PDF doesn't embed with that font when the font resolver has it. It covers
+a TrueType CIDFont (`CIDFontType2`) whose CIDs aren't of an Adobe character collection and whose
+descendant `/BaseFont`, without a subset prefix, starts with `Arial` or `TimesNewRoman` in its
+letters and digits, in any letter case. Arial Unicode MS is left out: it is mostly used for Chinese,
+Japanese and Korean text, which a stand-in face can draw from `/ToUnicode` and the standard font
+can't. Every other name has the query, the answer and the glyphs of craft-libs #6349.
+
+The resolver is asked with the `FontQuery::Fallback` of #6349, which carries the standard font, and
+this patch names it by the descendant's `/BaseFont`. The answer is kept when:
+
+- its PostScript name, or a full name that isn't just its family's, is that name, unless the
+  descriptor asks for bold (`/FontWeight` of 600 or more) or italic (the italic flag, a nonzero
+  `/ItalicAngle`) and neither the face nor the name is so; or
+- without a `,Style` suffix, the name is one of its names, a family name included, and the face is
+  bold and italic exactly as the name or the descriptor says.
+
 Otherwise the resolver is asked for the standard font, so one that answers every query keeps the
-standard stand-in. A name that is a standard font's own (`Helvetica`, `Courier-Bold`) is asked for
-as that standard font only. In the named font, a CID is the glyph index, ahead of the `ToUnicode`
-route, except where `/ToUnicode` names an identity CMap, whose codes are text: there the font's
-glyph for the character is drawn, or `.notdef`. A `/W` width of 0 doesn't squash that font's
-glyph. Tests: `crates/pdf/tests/interpretation/named_cid_face.rs`, with the fonts-build fixture
-`Tiny-glyf.ttf` renamed in memory.
+standard stand-in. In the named font, a CID is the glyph index, ahead of the `ToUnicode` route,
+except where `/ToUnicode` names an identity CMap, whose codes are text: there the font's glyph for
+the character is drawn, or `.notdef`. A `/W` width of 0 doesn't squash that font's glyph. Tests:
+`crates/pdf/tests/interpretation/named_cid_face.rs`, with the fonts-build fixture `Tiny-glyf.ttf`
+renamed in memory.
 
 #7291 was open in PdfCraft when it was ported, at e3fe7a7. The pull request numbers it hayro-interpret
 patch 107, which #7665 already holds here, so code comments label it

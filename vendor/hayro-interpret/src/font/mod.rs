@@ -642,9 +642,9 @@ pub struct FallbackFontQuery {
     /// when it has one. A TrueType CID font of no Adobe character collection is asked for with
     /// this query even then, as its CIDs are glyph ids in the very font it names, so a resolver
     /// may answer with that font; [`Self::pick_standard_font`] gives this one otherwise. Craft
-    /// patch (named CID face): an answer that isn't a face of that name and style is replaced by
-    /// the answer to [`FontQuery::Standard`], and a name that is a standard font's own
-    /// (`Helvetica`) is asked for with that query alone.
+    /// patch (named CID face): for an Arial or a Times New Roman (not Arial Unicode MS), an answer
+    /// that isn't the face of that name and style is replaced by the answer to
+    /// [`FontQuery::Standard`]; for any other name, the answer is used as it is.
     pub standard_font: Option<StandardFont>,
 }
 

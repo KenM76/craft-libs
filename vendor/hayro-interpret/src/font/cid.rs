@@ -67,8 +67,8 @@ pub(crate) struct Type0Font {
     /// gives glyph indexes in the author's font, which numbers its first 258 glyphs in the
     /// standard Macintosh order of the TrueType `post` table (#5889, #6449).
     mac_glyph_order: bool,
-    /// Craft patch (named CID face): the resolver gave the font the descendant names, so a CID
-    /// is that font's glyph index; see [`is_named_face`].
+    /// Craft patch (named CID face): the resolver gave the Arial or Times New Roman the descendant
+    /// names, so a CID is that font's glyph index; see [`is_named_face`].
     named_face: bool,
     /// Whether a non-embedded stand-in chosen from the font name or descriptor is italic/oblique.
     substitute_italic: bool,
@@ -118,11 +118,11 @@ impl Type0Font {
                 // `ArialMT` of collection `PDFAUTOCAD-Indentity0`). Asked for by the standard
                 // font its name stands for, the resolver could not answer with that font; the
                 // fallback query carries the standard font for when it has none.
+                // Craft patch (named CID face): the name of an Arial or a Times New Roman, whose
+                // answer is checked below.
+                let checked_name = standard.and_then(|_| checked_program_name(&descendant_font));
                 let (query, substitute_italic) = match standard {
-                    // Craft patch (named CID face): a standard font's own name stays with it.
-                    Some(standard)
-                        if adobe_collection || !true_type || is_standard_name(&descendant_font) =>
-                    {
+                    Some(standard) if adobe_collection || !true_type => {
                         (FontQuery::Standard(standard), standard.is_italic())
                     }
                     standard => {
@@ -138,10 +138,8 @@ impl Type0Font {
                         query.standard_font = standard;
                         // Craft patch (named CID face): the descendant names the font program; the
                         // Type 0 font's own name may carry the CMap's name after it.
-                        if standard.is_some()
-                            && let Some(name) = font_program_name(&descendant_font)
-                        {
-                            query.post_script_name = Some(name);
+                        if let Some(name) = &checked_name {
+                            query.post_script_name = Some(name.clone());
                         }
                         // The stand-in when the resolver has no face by this name.
                         let is_italic = standard.map_or(query.is_italic, |s| s.is_italic());
@@ -161,8 +159,9 @@ impl Type0Font {
                 // glyph ids. In place of any other answer, the standard font stands in.
                 if let FontQuery::Fallback(query) = &query
                     && let Some(standard) = query.standard_font
+                    && let Some(name) = &checked_name
                 {
-                    named_face = is_named_face(query, &font_descriptor, &answer);
+                    named_face = is_named_face(name, query, &font_descriptor, &answer);
                     if !named_face {
                         answer = font_resolver(&FontQuery::Standard(standard))?;
                     }
@@ -1156,60 +1155,70 @@ fn without_mt(name: &str) -> &str {
         .map_or(name, |(stem, _)| stem)
 }
 
-/// Craft patch (named CID face): whether the resolver's `answer` to `query` is the font that a
-/// TrueType CIDFont (`CIDFontType2`) the PDF doesn't embed names, when a standard font stands for
-/// that name and the CIDs aren't of an Adobe character collection: `Identity`, or a producer's own.
-/// Such CIDs are glyph indexes in the author's font (ISO 32000-1 §9.7.4.2 leaves glyph selection
-/// for a non-embedded TrueType CIDFont to the reader), so only that font draws them all: one of the
-/// face's names has to be that name, and its style the one the PDF asks for (a bold face's glyph
-/// ids aren't the regular face's).
+/// Craft patch (named CID face): the font program a CIDFont names, without a subset prefix, when it
+/// is an Arial or a Times New Roman, any cut or style of them (`ArialMT`, `Arial-Black`,
+/// `TimesNewRomanPS-BoldMT`). Only for these is the resolver's answer checked and a CID drawn as
+/// the face's glyph index ahead of its text. Arial Unicode MS isn't one of them: it is mostly used
+/// for Chinese, Japanese and Korean text, which a stand-in face can draw from `/ToUnicode` and the
+/// standard font can't.
+fn checked_program_name(descendant: &Dict<'_>) -> Option<String> {
+    let name = descendant.get::<Name<'_>>(BASE_FONT)?;
+    let name = strip_subset_prefix(name.as_str());
+    let key = face_key(name);
+    let checked = ["arial", "timesnewroman"]
+        .iter()
+        .any(|family| key.starts_with(family))
+        && !key.starts_with("arialunicode");
+    checked.then(|| name.to_string())
+}
+
+/// Craft patch (named CID face): whether the resolver's `answer` to `query` is the font that the
+/// PDF names, `name` (see [`checked_program_name`]), for a TrueType CIDFont (`CIDFontType2`) it
+/// doesn't embed and whose CIDs aren't of an Adobe character collection: `Identity`, or a
+/// producer's own. Such CIDs are glyph indexes in the author's font (ISO 32000-1 §9.7.4.2 leaves
+/// glyph selection for a non-embedded TrueType CIDFont to the reader), so only that font draws
+/// them all, in its own style: a bold face's glyph ids aren't the regular face's.
+///
+/// A PostScript or full name tells one face, so a face that has `name` as either is the font, even
+/// when its weight class and the words of its name disagree (Arial Black, Arial Rounded MT Bold);
+/// only a style of the descriptor that neither of them has speaks against it. A family name tells
+/// several faces, and of those only one of exactly the style asked for is the font.
 fn is_named_face(
+    name: &str,
     query: &FallbackFontQuery,
     descriptor: &Dict<'_>,
     answer: &(FontData, u32),
 ) -> bool {
-    let Some(name) = &query.post_script_name else {
-        return false;
-    };
     let Some(blob) = OpenTypeFontBlob::new(answer.0.clone(), answer.1) else {
         return false;
     };
     let font = blob.font_ref();
-    names_face(font, &face_key(name)) && face_style(font) == asked_style(name, query, descriptor)
+    let (face_bold, face_italic) = face_style(font);
+    let (name_bold, name_italic) = name_style(name);
+    let slanted = descriptor
+        .get::<f32>(ITALIC_ANGLE)
+        .is_some_and(|angle| angle != 0.0);
+    let (bold, italic) = (query.font_weight >= 600, query.is_italic || slanted);
+
+    if names_one_face(font, &face_key(name)) {
+        return (!bold || face_bold || name_bold) && (!italic || face_italic || name_italic);
+    }
+    let without_style = name.split_once(',').map_or(name, |(face, _)| face);
+    has_name(font, &FACE_NAMES, &face_key(without_style))
+        && (face_bold, face_italic) == (bold || name_bold, italic || name_italic)
 }
 
-/// Craft patch (named CID face): the font program a CIDFont names, without a subset prefix.
-fn font_program_name(descendant: &Dict<'_>) -> Option<String> {
-    descendant
-        .get::<Name<'_>>(BASE_FONT)
-        .map(|n| strip_subset_prefix(n.as_str()).to_string())
-}
-
-/// Craft patch (named CID face): whether a CIDFont has the name of one of the 14 standard fonts
-/// itself (`Helvetica`, `Courier-Bold`, `Times,Italic`), which the standard font draws whatever
-/// the resolver has. `ArialMT`, `TimesNewRoman` or `CourierNew` are fonts that it stands in for.
-fn is_standard_name(descendant: &Dict<'_>) -> bool {
-    font_program_name(descendant).is_some_and(|name| {
-        let family = name.split([',', '-']).next().unwrap_or_default();
-        ["Helvetica", "Courier", "Times", "Symbol", "ZapfDingbats"]
-            .iter()
-            .any(|standard| family.eq_ignore_ascii_case(standard))
-    })
-}
-
-/// Craft patch (named CID face): whether a bold and an italic face is asked for, by the font's
-/// name (`Arial,Bold`, `Arial-BoldItalicMT`) or its descriptor.
-fn asked_style(name: &str, query: &FallbackFontQuery, descriptor: &Dict<'_>) -> (bool, bool) {
+/// Craft patch (named CID face): whether a font's name says that it is bold and that it is italic
+/// (`Arial,Bold`, `Arial-BoldItalicMT`).
+fn name_style(name: &str) -> (bool, bool) {
     let name = name.to_ascii_lowercase();
-    let slanted = descriptor.get::<f32>(ITALIC_ANGLE).is_some_and(|angle| angle != 0.0);
     (
-        name.contains("bold") || query.font_weight >= 600,
-        name.contains("italic") || name.contains("oblique") || query.is_italic || slanted,
+        name.contains("bold"),
+        name.contains("italic") || name.contains("oblique"),
     )
 }
 
-/// Craft patch (named CID face): whether the face is bold (weight 600 or more) and italic, in the
-/// same terms as [`asked_style`].
+/// Craft patch (named CID face): whether the face itself is bold (weight 600 or more) and italic.
 fn face_style(font: &FontRef<'_>) -> (bool, bool) {
     let attributes = font.attributes();
     (
@@ -1218,24 +1227,32 @@ fn face_style(font: &FontRef<'_>) -> (bool, bool) {
     )
 }
 
-/// Whether the face's PostScript, full, family or typographic family name is `wanted`, a
-/// [`face_key`].
-fn names_face(font: &FontRef<'_>, wanted: &str) -> bool {
-    [
-        StringId::POSTSCRIPT_NAME,
-        StringId::FULL_NAME,
-        StringId::FAMILY_NAME,
-        StringId::TYPOGRAPHIC_FAMILY_NAME,
-    ]
-    .into_iter()
-    .flat_map(|id| font.localized_strings(id))
-    .any(|name| face_key(&name.to_string()) == wanted)
+/// The names of a face that can be the one a PDF gives.
+const FACE_NAMES: [StringId; 4] = [
+    StringId::POSTSCRIPT_NAME,
+    StringId::FULL_NAME,
+    StringId::FAMILY_NAME,
+    StringId::TYPOGRAPHIC_FAMILY_NAME,
+];
+
+/// Whether `wanted`, a [`face_key`], is the face's PostScript name, or its full name where that
+/// isn't just the family's (a regular face's often is).
+fn names_one_face(font: &FontRef<'_>, wanted: &str) -> bool {
+    let [postscript, full, families @ ..] = FACE_NAMES;
+    has_name(font, &[postscript], wanted)
+        || (has_name(font, &[full], wanted) && !has_name(font, &families, wanted))
 }
 
-/// A font name to compare: no `,Style` suffix, ASCII letters and digits only, lowercase
-/// (`Arial,Bold` and `arial` are the same face name; `ArialMT` and `Arial MT` too).
+/// Whether one of the face's names `ids` is `wanted`, a [`face_key`].
+fn has_name(font: &FontRef<'_>, ids: &[StringId], wanted: &str) -> bool {
+    ids.iter()
+        .flat_map(|id| font.localized_strings(*id))
+        .any(|name| face_key(&name.to_string()) == wanted)
+}
+
+/// A font name to compare: ASCII letters and digits only, lowercase (`ArialMT` and `Arial MT` are
+/// the same name, and so are `Arial,Bold` and `Arial Bold`).
 fn face_key(name: &str) -> String {
-    let name = name.split_once(',').map_or(name, |(face, _)| face);
     name.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
