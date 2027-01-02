@@ -249,13 +249,13 @@ trailer"
     assert_ne!(drawn.keys[0], drawn.keys[1]);
 }
 
-/// Only Arial and Times New Roman number their glyphs as this expects: a Helvetica keeps the
-/// standard stand-in even when the resolver has a face of that name.
+/// A standard font's own name keeps that font even when the resolver has a face of the name; a font
+/// that a standard font only stands in for is drawn by its own face.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn another_standard_font_keeps_the_standard_stand_in() {
+fn a_standard_fonts_own_name_keeps_that_font() {
     let cid = glyph('A');
-    for (name, named_face) in [("Helvetica", false), ("Courier", false), ("Arial", true), ("TimesNewRoman", true)] {
+    for (name, named_face) in [("Helvetica", false), ("Courier", false), ("Arial", true), ("TimesNewRoman", true), ("CourierNew", true)] {
         let face = with_table(TINY_GLYF, b"name", Some(&name_table(name, name)));
         let drawn = drawn_in(&pdf_named(name, "Adobe", "Identity", cid), Some(&face), &face);
         let ok = !drawn.is_empty() && drawn.iter().all(|(_, from_face)| *from_face == named_face);

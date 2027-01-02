@@ -28,6 +28,24 @@ fn a_portal_answer_falls_back_only_when_it_failed() {
 }
 
 #[trial]
+fn portal_save_failure_reasons_omit_private_details() {
+    use zbus::Error;
+
+    let path = "/home/example/private/drawing.svg";
+    let address = Error::Address(format!("unix:path={path}"));
+    let name = zbus::names::OwnedErrorName::try_from("org.example.Error.PrivateDetail").expect("a valid error name");
+    let message = zbus::message::Message::method_call("/", "SaveFile").expect("a call").build(&()).expect("a message");
+    let reply = Error::MethodError(name, Some(format!("access denied for {path}")), message);
+    assert_eq!(bus_failure(address), "invalid D-Bus address");
+    assert_eq!(bus_failure(reply), "D-Bus method call failed");
+    assert_eq!(bus_failure(Error::Failure(path.into())), "D-Bus request failed");
+
+    let malformed_uris = Value::from(path).try_to_owned().expect("an owned value");
+    let results = HashMap::from([("uris".to_owned(), malformed_uris)]);
+    assert_eq!(classify(0, TOO_QUICK, false, false, &results), Decision::Unavailable("invalid file list in the portal's answer".into()));
+}
+
+#[trial]
 fn file_uris_become_local_paths() {
     assert_eq!(file_uri_path("file:///home/me/Untitled-1.psd"), Some(PathBuf::from("/home/me/Untitled-1.psd")));
     assert_eq!(file_uri_path("file:///home/me/A%20b%C3%A9.png"), Some(PathBuf::from("/home/me/A bé.png")));
@@ -76,6 +94,8 @@ fn an_answer_of_another_shape_is_not_read() {
         let shape = uris.value_signature().to_string();
         assert!(answer_with(uris, None).is_err(), "{shape}");
     }
+    let remote = Value::from(vec!["smb://ann@nas/card".to_string()]);
+    assert_eq!(answer_with(remote, None), Err("the portal's answer is not a local file".into()), "the address stays out of the log");
 }
 
 /// X11 windows identify themselves to the desktop portal as `x11:<xid>`, while Wayland (which
@@ -92,6 +112,66 @@ fn x11_windows_are_named_to_the_portal() {
     assert_eq!(parent_id(Some(RawWindowHandle::Xcb(XcbWindowHandle::new(xcb_id)))), "x11:420000f");
     assert_eq!(parent_id(Some(RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::dangling())))), "");
     assert_eq!(parent_id(None), "");
+}
+
+/// In a Wayland session an X11 window, which runs through XWayland, is named to the portal only on
+/// GNOME. X11 sessions name it on every desktop, and a Wayland window stays as it is.
+#[trial]
+fn an_xwayland_window_is_named_to_the_portal_only_on_gnome() {
+    use std::num::NonZeroU32;
+    use std::ptr::NonNull;
+
+    use raw_window_handle::{WaylandWindowHandle, XcbWindowHandle, XlibWindowHandle};
+
+    let xlib = RawWindowHandle::Xlib(XlibWindowHandle::new(0x3a0000f));
+    let xcb = RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(0x3a0000f).unwrap()));
+    let sessions: [(&[(&str, &str)], bool); 19] = [
+        (&[], true),
+        (&[("WAYLAND_DISPLAY", ""), ("WAYLAND_SOCKET", ""), ("NIRI_SOCKET", "")], true),
+        (&[("XDG_SESSION_TYPE", "tty"), ("NIRI_SOCKET", "/run/niri.sock")], false),
+        (&[("XDG_SESSION_TYPE", "tty"), ("SWAYSOCK", "/run/sway.sock")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-1"), ("GNOME_DESKTOP_SESSION_ID", "")], false),
+        (&[("XDG_SESSION_TYPE", "x11"), ("XDG_CURRENT_DESKTOP", "KDE")], true),
+        (&[("XDG_SESSION_TYPE", "x11"), ("XDG_CURRENT_DESKTOP", "i3")], true),
+        (&[("WAYLAND_DISPLAY", "wayland-1")], false),
+        (&[("WAYLAND_SOCKET", "5")], false),
+        (&[("XDG_SESSION_TYPE", "wayland")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "niri")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "GNOME"), ("NIRI_SOCKET", "/run/niri.sock")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "KDE")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "X-Cinnamon")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "Budgie:GNOME")], false),
+        (&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "GNOME"), ("DESKTOP_SESSION", "budgie-desktop")], false),
+        (&[("XDG_SESSION_TYPE", "x11"), ("XDG_CURRENT_DESKTOP", "Budgie:GNOME")], true),
+        (&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "GNOME")], true),
+        (&[("XDG_SESSION_TYPE", "wayland"), ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")], true),
+    ];
+    for (vars, named) in sessions {
+        let var = |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned());
+        let expected = if named { "x11:3a0000f" } else { "" };
+        for window in [xlib, xcb] {
+            assert_eq!(parent_id(attachable(Some(window), &var)), expected, "{window:?} with {vars:?}");
+        }
+        let wayland = RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::dangling()));
+        assert_eq!(attachable(Some(wayland), &var), Some(wayland), "{vars:?}");
+        assert_eq!(attachable(None, &var), None, "{vars:?}");
+    }
+}
+
+/// A Save dialog that ends with response 2 after a while leaves a line in the log. The user's Cancel
+/// (response 1) and a Save the app cancelled leave none.
+#[trial]
+fn a_save_dialog_that_ends_without_an_answer_is_logged() {
+    let nothing: HashMap<String, OwnedValue> = HashMap::new();
+    let ended = format!("the portal's Save dialog ended without an answer (response 2) after {} ms", TOO_QUICK.as_millis());
+    let endings: [(u32, bool, &[&str]); 3] = [(2, false, &[ended.as_str()]), (2, true, &[]), (1, false, &[])];
+    for (code, cancel_queued, lines) in endings {
+        let (decision, records) =
+            craft_testkit::log::records(log::LevelFilter::Info, || classify(code, TOO_QUICK, cancel_queued, false, &nothing)).expect("the log");
+        assert_eq!(decision, Decision::Cancelled, "response {code}");
+        let logged: Vec<&str> = records.iter().map(|record| record.message.as_str()).collect();
+        assert_eq!(logged, lines, "response {code}, cancel queued: {cancel_queued}");
+    }
 }
 
 /// The Save dialog shows the suggested name's stem and starts on its type; a dialog that keeps the
@@ -183,7 +263,7 @@ fn a_portal_reply_settles_only_the_unchanged_basename_it_showed_without_its_suff
         let request = SaveRequest::new(&dialog, SaveHint { picked_type: true, ..SaveHint::default() }, String::new());
         let folder = Path::new("/run/user/1000/doc/a1b2c3d4");
         let reply = portal_reply(&format!("file:///run/user/1000/doc/a1b2c3d4/{returned}"), dialog.filters.get(chosen));
-        let SaveOutcome::Saved(DialogAnswer { answer, settled_portal_path }) = request.answer(reply) else {
+        let SaveOutcome::Saved(DialogAnswer { answer, settled_portal_path, .. }) = request.answer(reply) else {
             panic!("the portal selected a known type for {suggested}");
         };
         assert_eq!(answer, Answer::Saved { path: folder.join(returned), filter: Some(chosen) }, "leave the granted path intact");
@@ -204,6 +284,7 @@ fn an_unchanged_portal_stem_does_not_imply_a_type_if_several_were_offered() {
         SaveOutcome::Saved(DialogAnswer {
             answer: Answer::Saved { path: "/scratch/drawing.svg".into(), filter: None },
             settled_portal_path: Some("/scratch/drawing.svg.png".into()),
+            given: None,
         })
     );
 
@@ -218,6 +299,7 @@ fn an_unchanged_portal_stem_does_not_imply_a_type_if_several_were_offered() {
                 SaveOutcome::Saved(DialogAnswer {
                     answer: Answer::Saved { path: Path::new("/scratch").join(returned), filter: None },
                     settled_portal_path: settled.map(PathBuf::from),
+                    given: None,
                 }),
                 "{:?}",
                 unlisted.filters
@@ -232,16 +314,28 @@ fn an_unchanged_portal_stem_does_not_imply_a_type_if_several_were_offered() {
         SaveOutcome::Saved(DialogAnswer {
             answer: Answer::Saved { path: "/scratch/drawing.svg".into(), filter: None },
             settled_portal_path: Some("/scratch/drawing.svg.png".into()),
+            given: None,
         })
     );
 
     dialog.filters[1] = Filter::new("SVG", &["svg"]);
     let several = SaveRequest::new(&dialog, hint, String::new());
-    assert_eq!(several.answer(portal_reply(raw_uri, None)), SaveOutcome::Unavailable(AMBIGUOUS.into()));
+    // The refusal has the whole suggested name when the user left it alone, else the one typed, and the type the
+    // dialog started on.
+    let ambiguous = |path: &str, started_on| SaveOutcome::Ambiguous { path: path.into(), started_on: Some(started_on) };
+    let suggested = ambiguous("/scratch/drawing.svg.png", 0);
+    assert_eq!(several.answer(portal_reply(raw_uri, None)), suggested);
+    assert_eq!(several.answer(portal_reply("file:///scratch/logo", None)), ambiguous("/scratch/logo", 0));
+
+    // A caller that keeps names as typed is shown the bare stem too.
+    let bare = FileDialog { file_name: Some("drawing.svg".into()), ..dialog.clone() };
+    let as_typed = SaveRequest::new(&bare, SaveHint::default(), String::new());
+    assert_eq!(as_typed.name.as_deref(), Some("drawing"));
+    assert_eq!(as_typed.answer(portal_reply("file:///scratch/drawing", None)), ambiguous("/scratch/drawing.svg", 1));
 
     dialog.filters[1].name = "PNG".into();
     let duplicate = SaveRequest::new(&dialog, hint, String::new());
-    assert_eq!(duplicate.answer(portal_reply(raw_uri, dialog.filters.first())), SaveOutcome::Unavailable(AMBIGUOUS.into()));
+    assert_eq!(duplicate.answer(portal_reply(raw_uri, dialog.filters.first())), suggested);
 }
 
 /// An extension with a dot in it (`tar.gz`) picks the type that lists it whole, and a name ending

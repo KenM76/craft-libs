@@ -2,7 +2,8 @@ use crate::font::blob::{CffFontBlob, OpenTypeFontBlob, Type1FontBlob};
 use crate::font::generated::glyph_names;
 use crate::font::standard_font::{COMPOSITE_GLYPH_BASE, composed_outline, composite_id, select_standard_font};
 use crate::font::{
-    FallbackFontQuery, FontFlags, FontQuery, read_to_unicode, stretch_glyph, strip_subset_prefix,
+    CharCode, FallbackFontQuery, FontData, FontFlags, FontQuery, read_cmap, read_to_unicode,
+    stretch_glyph, strip_subset_prefix,
 };
 use crate::{CMapResolverFn, CacheKey, FontResolverFn};
 use hayro_cmap::{BfString, CMap, CharacterCollection, CidFamily, WritingMode};
@@ -16,7 +17,6 @@ use kurbo::{BezPath, Vec2};
 use skrifa::attribute::Style;
 use skrifa::charmap::MapVariant;
 use skrifa::raw::TableProvider;
-use skrifa::raw::collections::int_set::Domain;
 use skrifa::raw::tables::gsub::{ExtensionSubtable, Gsub, SingleSubst, SubstitutionLookup};
 use skrifa::raw::tables::post::DEFAULT_GLYPH_NAMES;
 use skrifa::raw::types::Tag;
@@ -68,7 +68,7 @@ pub(crate) struct Type0Font {
     /// standard Macintosh order of the TrueType `post` table (#5889, #6449).
     mac_glyph_order: bool,
     /// Craft patch (named CID face): the resolver gave the font the descendant names, so a CID
-    /// is that font's glyph index; see [`named_true_type`].
+    /// is that font's glyph index; see [`is_named_face`].
     named_face: bool,
     /// Whether a non-embedded stand-in chosen from the font name or descriptor is italic/oblique.
     substitute_italic: bool,
@@ -82,7 +82,7 @@ impl Type0Font {
         font_resolver: &FontResolverFn,
         cmap_resolver: &CMapResolverFn,
     ) -> Option<Self> {
-        let cmap = read_encoding(&dict.get::<Object<'_>>(ENCODING)?, cmap_resolver)?;
+        let cmap = read_cmap(&dict.get::<Object<'_>>(ENCODING)?, cmap_resolver)?;
 
         let horizontal = cmap.metadata().writing_mode != Some(WritingMode::Vertical);
 
@@ -101,32 +101,50 @@ impl Type0Font {
             .filter(|cc| cc.family != CidFamily::AdobeIdentity)
             .or_else(|| read_cid_system_info(&descendant_font));
 
-        let embedded = FontType::new(&font_descriptor);
-        let named = embedded
-            .is_none()
-            .then(|| {
-                named_true_type(
-                    dict,
-                    &descendant_font,
-                    &font_descriptor,
-                    character_collection.as_ref(),
-                    font_resolver,
-                )
-            })
-            .flatten();
-        let named_face = named.is_some();
-        let (font_type, fallback, substitute_italic) = match embedded.or(named) {
-            Some(ft) => (ft, named_face, false),
+        let adobe_collection = character_collection
+            .as_ref()
+            .is_some_and(|cc| cc.family.ucs2_cmap().is_some());
+        let true_type = descendant_font
+            .get::<Name<'_>>(SUBTYPE)
+            .is_some_and(|s| s.deref() == CID_FONT_TYPE2);
+
+        let mut named_face = false;
+        let (font_type, fallback, substitute_italic) = match FontType::new(&font_descriptor) {
+            Some(ft) => (ft, false, false),
             None => {
-                let (query, substitute_italic) =
-                    if let Some((standard, _)) = select_standard_font(dict, &font_descriptor) {
+                let standard = select_standard_font(dict, &font_descriptor).map(|(s, _)| s);
+                // PdfCraft patch: the CIDs of a TrueType CID font of no Adobe collection are glyph
+                // ids in the font it names, which only that very font draws (#6340: an AutoCAD
+                // `ArialMT` of collection `PDFAUTOCAD-Indentity0`). Asked for by the standard
+                // font its name stands for, the resolver could not answer with that font; the
+                // fallback query carries the standard font for when it has none.
+                let (query, substitute_italic) = match standard {
+                    // Craft patch (named CID face): a standard font's own name stays with it.
+                    Some(standard)
+                        if adobe_collection || !true_type || is_standard_name(&descendant_font) =>
+                    {
                         (FontQuery::Standard(standard), standard.is_italic())
-                    } else {
+                    }
+                    standard => {
                         // PdfCraft patch: the style comes from the descendant's descriptor.
                         let mut query =
                             FallbackFontQuery::with_descriptor(dict, Some(font_descriptor.clone()));
                         query.character_collection = character_collection.clone();
-                        let is_italic = query.is_italic;
+                        // PdfCraft patch: a resolver can tell a TrueType CIDFont from a CFF one.
+                        // Outside the predefined Chinese, Japanese and Korean collections, the
+                        // CIDs of a TrueType one are glyph ids of the font it names, so a resolver
+                        // reads this together with `character_collection`.
+                        query.is_cid_font_type2 = true_type;
+                        query.standard_font = standard;
+                        // Craft patch (named CID face): the descendant names the font program; the
+                        // Type 0 font's own name may carry the CMap's name after it.
+                        if standard.is_some()
+                            && let Some(name) = font_program_name(&descendant_font)
+                        {
+                            query.post_script_name = Some(name);
+                        }
+                        // The stand-in when the resolver has no face by this name.
+                        let is_italic = standard.map_or(query.is_italic, |s| s.is_italic());
 
                         warn!(
                             "unable to load CID font {} ({:?}), attempting fallback",
@@ -135,9 +153,21 @@ impl Type0Font {
                         );
 
                         (FontQuery::Fallback(query), is_italic)
-                    };
+                    }
+                };
 
-                let (data, index) = font_resolver(&query)?;
+                let mut answer = font_resolver(&query)?;
+                // Craft patch (named CID face): only the font that the PDF names draws the CIDs as
+                // glyph ids. In place of any other answer, the standard font stands in.
+                if let FontQuery::Fallback(query) = &query
+                    && let Some(standard) = query.standard_font
+                {
+                    named_face = is_named_face(query, &font_descriptor, &answer);
+                    if !named_face {
+                        answer = font_resolver(&FontQuery::Standard(standard))?;
+                    }
+                }
+                let (data, index) = answer;
                 let blob = OpenTypeFontBlob::new(data.clone(), index)
                     .map(FontType::OpenType)
                     .or_else(|| CffFontBlob::new(data).map(FontType::Cff))?;
@@ -188,9 +218,6 @@ impl Type0Font {
             to_unicode_is_cid_indexed = true;
         }
 
-        let adobe_collection = character_collection
-            .as_ref()
-            .is_some_and(|cc| cc.family.ucs2_cmap().is_some());
         // PdfCraft patch (107): only a substitute draws a CID through its character, and so
         // loses the vertical form the CID names; an embedded program has the CID's own glyph.
         let vertical_forms = character_collection
@@ -206,9 +233,7 @@ impl Type0Font {
         // `/BaseFont` may carry the CMap's name after it.
         let mac_glyph_order = fallback
             && !adobe_collection
-            && descendant_font
-                .get::<Name<'_>>(SUBTYPE)
-                .is_some_and(|s| s.deref() == CID_FONT_TYPE2)
+            && true_type
             && descendant_font
                 .get::<Name<'_>>(BASE_FONT)
                 .is_some_and(|n| numbers_glyphs_in_mac_order(strip_subset_prefix(n.as_str())));
@@ -243,17 +268,9 @@ impl Type0Font {
         })
     }
 
-    pub(crate) fn map_code(&self, code: u32) -> GlyphId {
+    pub(crate) fn map_code(&self, code: CharCode) -> GlyphId {
         let Some(cid) = self.code_to_cid(code) else {
             return GlyphId::NOTDEF;
-        };
-
-        // UCS2 maps are indexed by CIDs, while embededd `ToUnicode` maps are
-        // indexed by character code.
-        let to_unicode_key = if self.to_unicode_is_cid_indexed {
-            cid
-        } else {
-            code
         };
 
         // Craft patch (named CID face): the named font's own glyph, which the text may not tell
@@ -261,15 +278,16 @@ impl Type0Font {
         // `ToUnicode`, the codes are text rather than glyph indexes: a character the font lacks is
         // .notdef.
         if self.named_face {
-            return if self.identity_to_unicode {
-                self.map_via_unicode(code, cid).unwrap_or(GlyphId::NOTDEF)
+            let glyph = if self.identity_to_unicode {
+                self.map_via_unicode(code, cid)
             } else {
-                self.cid_to_gid_map.map(cid as u16)
+                u16::try_from(cid).ok().map(|cid| self.cid_to_gid_map.map(cid))
             };
+            return glyph.unwrap_or(GlyphId::NOTDEF);
         }
 
         if self.fallback
-            && let Some(glyph) = self.map_via_unicode(to_unicode_key, cid)
+            && let Some(glyph) = self.map_via_unicode(code, cid)
         {
             // Yay, Unicode worked!
             return glyph;
@@ -298,37 +316,110 @@ impl Type0Font {
         // At this point, not much we can do anymore. Just hope that the
         // selected font has the right glyph order, and map via that.
 
+        // Craft patch (used CMaps): a CID above `MAX_CID` has no glyph.
+        let Ok(cid) = u16::try_from(cid) else {
+            return GlyphId::NOTDEF;
+        };
+
         match &self.font_type {
-            FontType::OpenType(_) => self.cid_to_gid_map.map(cid as u16),
+            FontType::OpenType(_) => self.cid_to_gid_map.map(cid),
             FontType::Cff(c) => {
                 if c.is_cid() {
                     // Very confusing stuff going on here, see https://github.com/mozilla/pdf.js/pull/15563.
                     // The PDF spec makes it sounds like cid-to-gid map should only be used for TrueType fonts,
                     // but Acrobat also seems to support it for CFF fonts with some weird behavior.
                     if matches!(self.cid_to_gid_map, CidToGIdMap::Identity) {
-                        c.glyph_index_by_cid(cid as u16).unwrap_or(GlyphId::NOTDEF)
+                        c.glyph_index_by_cid(cid).unwrap_or(GlyphId::NOTDEF)
                     } else {
-                        GlyphId::new(self.cid_to_gid_map.inverse_map(GlyphId::new(cid)) as u32)
+                        let gid = GlyphId::new(u32::from(cid));
+                        GlyphId::new(u32::from(self.cid_to_gid_map.inverse_map(gid)))
                     }
                 } else {
-                    self.cid_to_gid_map.map(cid as u16)
+                    self.cid_to_gid_map.map(cid)
                 }
             }
             // Maybe we need similar processing to CFF fonts? But since
             // Type1 fonts are invalid anyway, let's just ignore for now.
-            FontType::Type1(_) => GlyphId::new(cid),
+            FontType::Type1(_) => GlyphId::new(u32::from(cid)),
         }
     }
 
-    /// Map a character code (or CID) to a glyph ID
+    /// The text that `/ToUnicode`, or the collection's UCS2 `CMap` in its place, gives `code`,
+    /// whose CID is `cid`.
+    fn to_unicode_text(&self, code: CharCode, cid: u32) -> Option<BfString> {
+        let to_unicode = self.to_unicode.as_ref()?;
+        // PdfCraft patch (85): a `/ToUnicode` written as a CID CMap (`begincidrange` /
+        // `begincidchar`, whose destinations are numbers) gives the code's Unicode value as
+        // that number, as pdftotext and PDFium extract it. ISO 32000-2 §9.10.3 has
+        // `beginbfrange` / `beginbfchar` here; Word writes CID ranges, and such text extracted
+        // nothing.
+        // Craft patch (unmapped codes): only a numeric range can supply text on this path.
+        // The CID lookup's bf fallback can accept a text entry written at a different length.
+        let number = |key, len| {
+            to_unicode
+                .lookup_cid_code_in_ranges(key, len)
+                .and_then(char::from_u32)
+                .map(BfString::Char)
+        };
+        let of_any_length = |key| {
+            // A length-independent lookup also accepts the CID lookup's bf fallback.
+            to_unicode.lookup_bf_string(key).or_else(|| {
+                (1..=4).find_map(|len| {
+                    to_unicode
+                        .lookup_cid_code(key, len)
+                        .and_then(char::from_u32)
+                        .map(BfString::Char)
+                })
+            })
+        };
+
+        // UCS2 maps are indexed by CIDs, while embedded `ToUnicode` maps are
+        // indexed by character code.
+        if self.to_unicode_is_cid_indexed {
+            return of_any_length(cid);
+        }
+        // Craft patch (unmapped codes): the bf entry of the code's own length first. Some files write
+        // the entries with another length than the codes have; such an entry is this code's unless
+        // a code of another length has the same value and a CID.
+        to_unicode
+            .lookup_bf_string_of_len(code.value, code.len)
+            .or_else(|| {
+                let shared = (1..=4).any(|len| {
+                    len != code.len && self.encoding.lookup_cid_code(code.value, len).is_some()
+                });
+                if shared {
+                    number(code.value, code.len)
+                } else {
+                    of_any_length(code.value)
+                }
+            })
+    }
+
+    /// Map a character code to a glyph ID
     /// by first getting its Unicode and then looking up the codepoint in the
     /// font's cmap. `cid` is the code's CID.
-    fn map_via_unicode(&self, key: u32, cid: u32) -> Option<GlyphId> {
-        let (character, selector) = if self.named_face && self.identity_to_unicode {
-            (char::from_u32(key)?, None)
+    fn map_via_unicode(&self, code: CharCode, cid: u32) -> Option<GlyphId> {
+        // Craft patch (named CID face): the codes of an identity `ToUnicode` are the characters,
+        // whether or not the resolver has that CMap.
+        let text = if self.named_face && self.identity_to_unicode {
+            char::from_u32(code.value).map(BfString::Char)
         } else {
-            self.to_unicode_char(key)?
+            self.to_unicode_text(code, cid)
         };
+        let (character, selector) = text
+            .and_then(|bf| match bf {
+                BfString::Char(c) => Some((c, None)),
+                // PdfCraft patch: a character and a variation selector is that character in a
+                // given form, as Adobe-Japan1 maps the JIS X 0208 forms of the kanji that
+                // JIS X 0213:2004 redrew (噂 is U+5642 U+E0100). Other strings (ligatures) still
+                // have no glyph.
+                BfString::String(s) => {
+                    let mut chars = s.chars();
+                    let character = chars.next()?;
+                    let selector = chars.next().filter(|c| is_variation_selector(*c))?;
+                    chars.next().is_none().then_some((character, Some(selector)))
+                }
+            })?;
 
         match &self.font_type {
             FontType::OpenType(t) => {
@@ -390,38 +481,6 @@ impl Type0Font {
         }
     }
 
-    /// The character, and any variation selector after it, the `ToUnicode` map gives `key`.
-    fn to_unicode_char(&self, key: u32) -> Option<(char, Option<char>)> {
-        let to_unicode = self.to_unicode.as_ref()?;
-
-        to_unicode
-            .lookup_bf_string(key)
-            .or_else(|| {
-                for len in 0..4 {
-                    if let Some(code) = to_unicode.lookup_cid_code(key, len)
-                        && let Some(code) = char::from_u32(code.to_u32())
-                    {
-                        return Some(BfString::Char(code));
-                    }
-                }
-
-                None
-            })
-            .and_then(|bf| match bf {
-                BfString::Char(c) => Some((c, None)),
-                // PdfCraft patch: a character and a variation selector is that character in a
-                // given form, as Adobe-Japan1 maps the JIS X 0208 forms of the kanji that
-                // JIS X 0213:2004 redrew (噂 is U+5642 U+E0100). Other strings (ligatures) still
-                // have no glyph.
-                BfString::String(s) => {
-                    let mut chars = s.chars();
-                    let character = chars.next()?;
-                    let selector = chars.next().filter(|c| is_variation_selector(*c))?;
-                    chars.next().is_none().then_some((character, Some(selector)))
-                }
-            })
-    }
-
     /// PdfCraft patch: the substitute's glyph for the author's glyph that `cid` gives, found by
     /// that glyph's name in the standard Macintosh order. `None` past the 258 glyphs the order
     /// names, and for a substitute that isn't a name-keyed CFF font (the standard substitutes
@@ -443,17 +502,12 @@ impl Type0Font {
         Some(c.glyph_index_by_name(name).unwrap_or(GlyphId::NOTDEF))
     }
 
-    fn code_to_cid(&self, code: u32) -> Option<u32> {
-        for byte_len in 1..=4_u8 {
-            if let Some(cid) = self.encoding.lookup_cid_code(code, byte_len) {
-                return Some(cid);
-            }
-        }
-
-        None
+    /// The CID of a code, looked up at the code's own length (Craft patch, unmapped codes).
+    fn code_to_cid(&self, code: CharCode) -> Option<u32> {
+        self.encoding.lookup_cid_code(code.value, code.len)
     }
 
-    pub(crate) fn outline_glyph(&self, glyph: GlyphId, code: u32) -> BezPath {
+    pub(crate) fn outline_glyph(&self, glyph: GlyphId, code: CharCode) -> BezPath {
         let path = match &self.font_type {
             FontType::OpenType(t) => t.outline_glyph(glyph),
             FontType::Cff(c) => {
@@ -475,10 +529,9 @@ impl Type0Font {
             FontType::Type1(t) => t.outline_glyph(glyph),
         };
 
-        if self.fallback
+        if let Some(expected_width) = self.outline_width(code)
             && let FontType::OpenType(t) = &self.font_type
             && let Some(actual_width) = t.glyph_metrics().advance_width(glyph)
-            && let Some(expected_width) = self.fitted_width(code)
         {
             return stretch_glyph(path, expected_width, actual_width);
         }
@@ -486,19 +539,21 @@ impl Type0Font {
         path
     }
 
-    /// Craft patch (named CID face): the width the outline for `code` is fitted to, if it is.
-    pub(crate) fn fitted_width(&self, code: u32) -> Option<f32> {
+    /// Craft patch (outline widths): the width given for `code`, to which its glyph in an OpenType
+    /// substitute is stretched. The glyphs of other programs keep their own width.
+    pub(crate) fn outline_width(&self, code: CharCode) -> Option<f32> {
         if !self.fallback || !matches!(self.font_type, FontType::OpenType(_)) {
             return None;
         }
+
         // Only use an expected width if there is an explicit /W array,
         // not the default width, as it leads to weird results from my testing.
         let width = self.widths.get(&self.code_to_cid(code)?).copied()?;
-        // A zero width doesn't squash the named font's glyph.
+        // Craft patch (named CID face): a zero width doesn't squash the named font's glyph.
         (!(self.named_face && width == 0.0)).then_some(width)
     }
 
-    pub(crate) fn font_data(&self) -> Option<crate::font::FontData> {
+    pub(crate) fn font_data(&self) -> Option<FontData> {
         match &self.font_type {
             FontType::OpenType(t) => Some(t.font_data()),
             FontType::Cff(c) => Some(c.font_data()),
@@ -578,7 +633,7 @@ impl Type0Font {
         }
     }
 
-    pub(crate) fn code_advance(&self, code: u32) -> Vec2 {
+    pub(crate) fn code_advance(&self, code: CharCode) -> Vec2 {
         let cid = self.code_to_cid(code).unwrap_or(0);
         if self.horizontal {
             Vec2::new(self.horizontal_width(cid) as f64, 0.0)
@@ -592,7 +647,7 @@ impl Type0Font {
     /// PdfCraft patch: the code's width w0 (its horizontal displacement, from `/W` or `/DW`)
     /// in either writing mode. In vertical writing it is the glyph's extent across the column
     /// (ISO 32000-2 §9.7.4.3).
-    pub(crate) fn code_horizontal_width(&self, code: u32) -> f32 {
+    pub(crate) fn code_horizontal_width(&self, code: CharCode) -> f32 {
         self.horizontal_width(self.code_to_cid(code).unwrap_or(0))
     }
 
@@ -604,22 +659,24 @@ impl Type0Font {
         self.horizontal
     }
 
-    pub(crate) fn read_code(&self, bytes: &[u8], offset: usize) -> (u32, usize) {
-        let mut code = 0_u32;
-        let remaining = bytes.len() - offset;
+    pub(crate) fn read_code(&self, bytes: &[u8], offset: usize) -> CharCode {
+        let codes = || {
+            (1_u8..=4).zip(&bytes[offset..]).scan(0_u32, |value, (len, byte)| {
+                *value = (*value << 8) | u32::from(*byte);
+                Some(CharCode { value: *value, len })
+            })
+        };
 
-        for n in 0..4.min(remaining) {
-            code = (code << 8) | bytes[offset + n] as u32;
-
-            if self.encoding.lookup_cid_code(code, (n + 1) as u8).is_some() {
-                return (code, n + 1);
-            }
-        }
-
-        (0, 1)
+        // Craft patch (unmapped codes): a code of the codespace that has no CID takes all its
+        // bytes and draws .notdef (ISO 32000-2 §9.7.6.3). Read one byte on, its other bytes joined
+        // the next code, so the text after it became other characters.
+        codes()
+            .find(|code| self.code_to_cid(*code).is_some())
+            .or_else(|| codes().find(|code| self.encoding.in_codespace(code.value, code.len)))
+            .unwrap_or(CharCode { value: 0, len: 1 })
     }
 
-    pub(crate) fn origin_displacement(&self, code: u32) -> Vec2 {
+    pub(crate) fn origin_displacement(&self, code: CharCode) -> Vec2 {
         let cid = self.code_to_cid(code).unwrap_or(0);
 
         if self.is_horizontal() {
@@ -633,36 +690,16 @@ impl Type0Font {
 
     /// The text a character code stands for, or `None` when the font gives none (or, for an
     /// identity `/ToUnicode` name, when the code is a control or a lone surrogate).
-    pub(crate) fn char_code_to_unicode(&self, code: u32) -> Option<BfString> {
+    pub(crate) fn char_code_to_unicode(&self, code: CharCode) -> Option<BfString> {
         if self.identity_to_unicode {
             // Controls and lone surrogates are not text. The same rule builds the editing
             // map, `identity_to_unicode` in crates/fonts/src/pdf.rs: keep both alike.
-            return char::from_u32(code)
+            return char::from_u32(code.value)
                 .filter(|c| !c.is_control())
                 .map(BfString::Char);
         }
-        if let Some(to_unicode) = &self.to_unicode {
-            let key = if self.to_unicode_is_cid_indexed {
-                self.code_to_cid(code).unwrap_or(0)
-            } else {
-                code
-            };
-            // PdfCraft patch (85): a `/ToUnicode` written as a CID CMap (`begincidrange` /
-            // `begincidchar`, whose destinations are numbers) gives the code's Unicode value as
-            // that number, as glyph lookup already reads it (`map_via_unicode`) and as pdftotext
-            // and PDFium extract it. ISO 32000-2 §9.10.3 has `beginbfrange` / `beginbfchar` here;
-            // Word writes CID ranges, and such text extracted nothing.
-            if let Some(s) = to_unicode.lookup_bf_string(key).or_else(|| {
-                (1..=4)
-                    .find_map(|len| {
-                        to_unicode
-                            .lookup_cid_code(key, len)
-                            .and_then(|cid| char::from_u32(cid.to_u32()))
-                    })
-                    .map(BfString::Char)
-            }) {
-                return Some(s);
-            }
+        if let Some(s) = self.to_unicode_text(code, self.code_to_cid(code).unwrap_or(0)) {
+            return Some(s);
         }
         // PdfCraft patch (84): then the collection's UCS2 CMap, by the code's CID.
         if let Some(ucs2) = self.ucs2.as_ref().and_then(Ucs2::cmap)
@@ -1052,11 +1089,12 @@ impl CidToGIdMap {
             let mut forward = HashMap::new();
             let mut inverse = HashMap::new();
 
-            for (cid, gid) in decoded.chunks_exact(2).enumerate() {
+            // Craft patch (used CMaps): bytes after the entry of CID 65535 belong to no CID.
+            for (cid, gid) in (0..=u16::MAX).zip(decoded.chunks_exact(2)) {
                 let gid = GlyphId::new(u16::from_be_bytes([gid[0], gid[1]]) as u32);
 
-                forward.insert(cid as u16, gid);
-                inverse.insert(gid, cid as u16);
+                forward.insert(cid, gid);
+                inverse.insert(gid, cid);
             }
 
             Some(Self::Mapped { forward, inverse })
@@ -1118,54 +1156,55 @@ fn without_mt(name: &str) -> &str {
         .map_or(name, |(stem, _)| stem)
 }
 
-/// Craft patch (named CID face): the font itself, for a TrueType CIDFont (`CIDFontType2`) the PDF
-/// doesn't embed whose CIDs aren't of an Adobe character collection: `Identity`, or a producer's
-/// own. Such CIDs are glyph indexes in the author's font (ISO 32000-1 §9.7.4.2 leaves glyph
-/// selection for a non-embedded TrueType CIDFont to the reader), so only that font draws them
-/// all. Only Arial and Times New Roman, which a standard font would stand in for, are asked about
-/// (other names already reach the resolver). The resolver is asked for it by the descendant's
-/// name, and its answer is kept only when one of the face's names is that name and its style is
-/// the one the PDF asks for (a bold face's glyph ids aren't the regular face's); otherwise, as
-/// before, a standard font stands in.
-fn named_true_type(
-    dict: &Dict<'_>,
-    descendant: &Dict<'_>,
+/// Craft patch (named CID face): whether the resolver's `answer` to `query` is the font that a
+/// TrueType CIDFont (`CIDFontType2`) the PDF doesn't embed names, when a standard font stands for
+/// that name and the CIDs aren't of an Adobe character collection: `Identity`, or a producer's own.
+/// Such CIDs are glyph indexes in the author's font (ISO 32000-1 §9.7.4.2 leaves glyph selection
+/// for a non-embedded TrueType CIDFont to the reader), so only that font draws them all: one of the
+/// face's names has to be that name, and its style the one the PDF asks for (a bold face's glyph
+/// ids aren't the regular face's).
+fn is_named_face(
+    query: &FallbackFontQuery,
     descriptor: &Dict<'_>,
-    collection: Option<&CharacterCollection>,
-    font_resolver: &FontResolverFn,
-) -> Option<FontType> {
-    let true_type = descendant
-        .get::<Name<'_>>(SUBTYPE)
-        .is_some_and(|s| s.deref() == CID_FONT_TYPE2);
-    if !true_type
-        || collection.is_some_and(|cc| cc.family.ucs2_cmap().is_some())
-        || select_standard_font(dict, descriptor).is_none()
-    {
-        return None;
-    }
-    let mut query = FallbackFontQuery::with_descriptor(descendant, Some(descriptor.clone()));
-    query.character_collection = collection.cloned();
-    query.is_italic |= descriptor.get::<f32>(ITALIC_ANGLE).is_some_and(|angle| angle != 0.0);
-    let name = query.post_script_name.clone()?;
-    let wanted = face_key(&name);
-    if !["arial", "times"].iter().any(|face| wanted.starts_with(face)) {
-        return None;
-    }
-    let style = asked_style(&name, &query);
-    let (data, index) = font_resolver(&FontQuery::Fallback(query))?;
-    let blob = OpenTypeFontBlob::new(data, index)?;
+    answer: &(FontData, u32),
+) -> bool {
+    let Some(name) = &query.post_script_name else {
+        return false;
+    };
+    let Some(blob) = OpenTypeFontBlob::new(answer.0.clone(), answer.1) else {
+        return false;
+    };
     let font = blob.font_ref();
-    (names_face(font, &wanted) && face_style(font) == style)
-        .then_some(FontType::OpenType(blob))
+    names_face(font, &face_key(name)) && face_style(font) == asked_style(name, query, descriptor)
+}
+
+/// Craft patch (named CID face): the font program a CIDFont names, without a subset prefix.
+fn font_program_name(descendant: &Dict<'_>) -> Option<String> {
+    descendant
+        .get::<Name<'_>>(BASE_FONT)
+        .map(|n| strip_subset_prefix(n.as_str()).to_string())
+}
+
+/// Craft patch (named CID face): whether a CIDFont has the name of one of the 14 standard fonts
+/// itself (`Helvetica`, `Courier-Bold`, `Times,Italic`), which the standard font draws whatever
+/// the resolver has. `ArialMT`, `TimesNewRoman` or `CourierNew` are fonts that it stands in for.
+fn is_standard_name(descendant: &Dict<'_>) -> bool {
+    font_program_name(descendant).is_some_and(|name| {
+        let family = name.split([',', '-']).next().unwrap_or_default();
+        ["Helvetica", "Courier", "Times", "Symbol", "ZapfDingbats"]
+            .iter()
+            .any(|standard| family.eq_ignore_ascii_case(standard))
+    })
 }
 
 /// Craft patch (named CID face): whether a bold and an italic face is asked for, by the font's
 /// name (`Arial,Bold`, `Arial-BoldItalicMT`) or its descriptor.
-fn asked_style(name: &str, query: &FallbackFontQuery) -> (bool, bool) {
+fn asked_style(name: &str, query: &FallbackFontQuery, descriptor: &Dict<'_>) -> (bool, bool) {
     let name = name.to_ascii_lowercase();
+    let slanted = descriptor.get::<f32>(ITALIC_ANGLE).is_some_and(|angle| angle != 0.0);
     (
         name.contains("bold") || query.font_weight >= 600,
-        name.contains("italic") || name.contains("oblique") || query.is_italic,
+        name.contains("italic") || name.contains("oblique") || query.is_italic || slanted,
     )
 }
 
@@ -1276,30 +1315,6 @@ fn read_cid_system_info(descendant_font: &Dict<'_>) -> Option<CharacterCollectio
     Some(CharacterCollection { family, supplement })
 }
 
-fn read_encoding(object: &Object<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
-    // TODO: Support fetching CMaps referenced via `usecmap` in the PDF.
-    match object {
-        Object::Name(n) => {
-            let cmap_type = hayro_cmap::CMapName::from_bytes(n.deref());
-            match cmap_type {
-                hayro_cmap::CMapName::IdentityH => Some(CMap::identity_h()),
-                hayro_cmap::CMapName::IdentityV => Some(CMap::identity_v()),
-                _ => {
-                    let data = (cmap_resolver)(cmap_type)?;
-                    let resolver = cmap_resolver.clone();
-                    CMap::parse(data, move |n| (resolver)(n))
-                }
-            }
-        }
-        Object::Stream(s) => {
-            let decoded = s.decoded().ok()?;
-            let resolver = cmap_resolver.clone();
-            CMap::parse(&decoded, move |n| (resolver)(n))
-        }
-        _ => None,
-    }
-}
-
 /// PdfCraft patch test (ported from craft-libs): a /W2 run whose first CID is past `MAX_CID`
 /// is skipped and the rest of the table kept.
 #[cfg(test)]
@@ -1389,6 +1404,70 @@ mod width_tests {
         }
         for array in ["[7 0 R [-1000 500 880]]", "[8 0 R 22 -900 400 800]", "[20 [7 0 R 500 880]]"] {
             assert!(vertical(array).is_empty(), "{array}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::font::standard_font::StandardFont;
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::ObjectIdentifier;
+    use std::sync::Mutex;
+
+    enum Asked {
+        Standard(StandardFont),
+        Fallback(FallbackFontQuery),
+    }
+
+    /// What the resolver is asked for a non-embedded Type 0 `ArialMT` whose descendant is
+    /// `subtype`, of the collection `registry`-`ordering`, with a descriptor that calls it serif
+    /// (flags 42, as AutoCAD writes).
+    fn asked(subtype: &str, registry: &str, ordering: &str) -> Asked {
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >> endobj\n\
+             5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /ArialMT /Encoding /Identity-H /DescendantFonts [6 0 R] >> endobj\n\
+             6 0 obj << /Type /Font /Subtype /{subtype} /BaseFont /ArialMT /CIDSystemInfo << /Registry ({registry}) /Ordering ({ordering}) /Supplement 0 >> /FontDescriptor 7 0 R >> endobj\n\
+             7 0 obj << /Type /FontDescriptor /FontName /ArialMT /Flags 42 >> endobj\n\
+             trailer << /Root 1 0 R >>\n%%EOF\n"
+        );
+        let pdf = Pdf::new(pdf.into_bytes()).unwrap();
+        let dict = pdf.xref().get::<Dict<'_>>(ObjectIdentifier::new(5, 0)).unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let record = Arc::clone(&seen);
+        let resolver: FontResolverFn = Arc::new(move |query| {
+            *record.lock().unwrap() = Some(match query {
+                FontQuery::Standard(s) => Asked::Standard(*s),
+                FontQuery::Fallback(f) => Asked::Fallback(f.clone()),
+            });
+            None
+        });
+        let cmaps: CMapResolverFn = Arc::new(|_| None);
+        let _ = Type0Font::new(&dict, &resolver, &cmaps);
+        seen.lock().unwrap().take().expect("the resolver was asked")
+    }
+
+    /// #6340: a TrueType CID font of no Adobe collection numbers its CIDs by the glyphs of the
+    /// font it names, so the resolver is asked for that font by name, with the standard font
+    /// the name stands for as what it falls back to: Helvetica for Arial, though the descriptor
+    /// calls it serif.
+    #[test]
+    fn a_truetype_cid_font_of_no_adobe_collection_is_asked_for_by_name() {
+        for (registry, ordering) in [("PDFAUTOCAD", "Indentity0"), ("Adobe", "Identity")] {
+            let Asked::Fallback(query) = asked("CIDFontType2", registry, ordering) else {
+                panic!("{registry}-{ordering}: asked for a standard font");
+            };
+            assert_eq!(query.post_script_name.as_deref(), Some("ArialMT"));
+            assert!(query.character_collection.is_some(), "{registry}-{ordering}");
+            assert!(matches!(query.pick_standard_font(), StandardFont::Helvetica), "{registry}-{ordering}");
+        }
+        // An Adobe collection's CIDs are its own, not the named font's glyphs; a CFF CID font's
+        // are mapped by its charset. Both keep the standard font.
+        for (subtype, registry, ordering) in [("CIDFontType2", "Adobe", "Japan1"), ("CIDFontType0", "PDFAUTOCAD", "Indentity0")] {
+            assert!(matches!(asked(subtype, registry, ordering), Asked::Standard(StandardFont::Helvetica)), "{subtype} {registry}-{ordering}");
         }
     }
 }

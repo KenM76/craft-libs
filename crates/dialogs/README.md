@@ -114,7 +114,14 @@ self.dialogs.show_pending(Some(frame));
   into winit's handler. Under `panic = "abort"` a panic while showing aborts the app; the crate
   checks what rfd would otherwise panic on (on macOS, a parent view that isn't in a window) before
   it calls rfd.
-- `Unavailable` means no dialog could be shown; report it as an error, not as Cancel.
+- `Unavailable` means no dialog could be shown, it stopped without an answer, or a macOS Save sheet did
+  not take the name of the format chosen in its Format menu; report it as an error, not as Cancel.
+  With `FilePanels::pump_with` (feature `ui`) the in-app chooser opens instead. After a Save panel that
+  opened, it starts with the name, the folder and the file type the user gave that panel. On Linux and the
+  BSDs that panel does not tell the type picked, so the chooser starts on the type the panel started on. A
+  folder in the document portal is not used.
+- `ui::UnavailableWords::sentence` is the text for the user. It names the packages to install only on
+  Linux and the BSDs.
 - `set_override` answers every request without a native dialog, for tests and automation. The
   answers still arrive through `take_answers` after `show_pending`.
 - Filter extensions match in any letter case on every platform. On Linux and the BSDs, where rfd
@@ -129,6 +136,11 @@ self.dialogs.show_pending(Some(frame));
 | Save | sheet on the parent window | modal owned by the parent |
 | Message | sheet on the parent window | modal owned by the parent |
 
+In a Wayland session an app whose window runs through XWayland gets Open, Folder and Save dialogs
+without a parent window, except on GNOME, whose compositor attaches them. On Linux and the BSDs a file
+dialog that ends without a file writes an `info` line to the log. A Save that the user ends with Cancel
+in the portal's dialog, or that the app cancels, writes none.
+
 On macOS, Open and Folder follow native apps: `-[NSOpenPanel beginWithCompletionHandler:]`
 shows a panel the user can move away from the window, and the window keeps working. A sheet stays
 centred on its window when the window is resized, which feels wrong for Open. rfd 0.17.2 can't
@@ -136,17 +148,22 @@ show this panel: its async dialogs always begin a sheet, on the main or first wi
 parent is given (`backend/macos/modal_future.rs:71-102`). The crate shows it with objc2-app-kit's
 safe bindings. A request made while the panel is open brings the panel to the front.
 
-Save and message boxes are sheets through rfd's async dialogs. rfd falls back to the blocking
+Message boxes are sheets through rfd's async dialogs, and so is a Save whose parent window can't
+be found. rfd falls back to the blocking
 `runModal` when the app isn't running or has no window (`modal_future.rs:79-118`), so on macOS
 they start only with a parent in a running app, and answer `Unavailable` otherwise. Dialogs needed
 before the event loop starts or after it ends (startup and crash messages) stay blocking `rfd`
 calls in the app.
 
-A Save that offers two or more file types is a sheet the crate makes itself, with a Format menu
+A Save with a parent window on screen is a sheet the crate makes itself, so rfd's panel, which
+orders the window that was key when it opened front again when it closes, can't bring back a
+dialog window the app closed as it saved. A Save that offers two or more file types has a Format menu
 that lists each type by name, the suggested name's type chosen. Choosing a type changes the
-extension in the name field, and the answer is `Saved` with the chosen type's index in `filter`.
+extension in the name field, also between two types macOS counts as one (`svg` and `svgz`), and the
+answer is `Saved` with the chosen type's index in `filter`.
 The menu's label is `FileDialog::format_label`, set from `FilePanels::set_format_label` (English
-"Format:" when unset). A Save with one type is rfd's sheet, which has no menu.
+"Format:" when unset). A Save with one type or none has no menu, allows that type's extensions (any
+file for none or `*`) and answers `Saved` with no `filter`.
 
 ## Follow-ups
 

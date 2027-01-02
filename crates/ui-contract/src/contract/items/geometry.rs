@@ -1,9 +1,16 @@
 //! Where rows sit: the rows' rect and scroll range, which rows a pass builds, and rows on the screen.
 
+use super::hooks::bar_look;
 use super::{ItemsHooks, ROW};
 use crate::contract::{Collection, Cx, PartsCx};
 use craft_behavior::{Flow, HitLevel, HitPriority, ItemLayout, ScrollPos, SelectionModel};
 use egui::{Context, Id, Pos2, Rect};
+use std::sync::Arc;
+
+/// How far (in points) rows or columns may run past the view and still fit it: sizes are split and summed again in
+/// `f32`, so content that exactly fits can total a hair more than the view, and a bar that comes and goes with that
+/// error moves the content beside it as a panel is resized.
+pub(super) const OVERFLOW_TOLERANCE: f64 = 0.5;
 
 impl<'s, 'r, C: Collection> ItemsHooks<'s, 'r, C> {
     /// The rect of the rows: the content rect below the header row.
@@ -30,14 +37,45 @@ impl<'s, 'r, C: Collection> ItemsHooks<'s, 'r, C> {
     }
 
     /// Whether the scroll bar shows over the rows' rect `view`: the rows scroll and run past its height, or the bar
-    /// zooms them.
+    /// zooms them. Rows that run past the view by less than `OVERFLOW_TOLERANCE` fit it.
     pub(super) fn shows_bar(&self, view: Rect) -> bool {
-        self.scrolls && !self.in_view && (self.bar_zooms || self.max_offset(view.height()) > self.min_offset(view.height()))
+        let range = self.max_offset(view.height()) - self.min_offset(view.height());
+        self.scrolls && !self.in_view && (self.bar_zooms || range > OVERFLOW_TOLERANCE)
     }
 
-    /// The rows' rect `view` less the scroll bar's track while the bar shows.
+    /// Places the rows beside a scroll bar `bar` wide when it shows over the rows' rect `view`, for a collection that
+    /// lays them out so (`Collection::layout_beside_bar`), else across the whole width. The rows across the width decide,
+    /// so rows that fit only beside the bar stay there and do not go back and forth.
+    pub(super) fn settle_layout(&mut self, comp: &C, (ctx, id): (&Context, Id), view: Rect, bar: f32) {
+        if self.source.is_empty() {
+            return;
+        }
+        let beside = if let Some(across) = self.across.take() {
+            let beside = self.layout.replace(Arc::clone(&across));
+            self.take_extent(comp, ctx, id, &across);
+            self.columns = across.column_count() as u32;
+            beside
+        } else {
+            None
+        };
+        if !self.shows_bar(view) {
+            if beside.is_some()
+                && let Some(across) = self.layout.as_deref()
+            {
+                comp.layout_settled(across);
+            }
+            return;
+        }
+        let Some(beside) = beside.or_else(|| comp.layout_beside_bar(self.layout.as_deref()?, bar).map(Arc::new)) else { return };
+        self.take_extent(comp, ctx, id, &beside);
+        comp.layout_settled(&beside);
+        self.columns = beside.column_count() as u32;
+        self.across = self.layout.replace(beside);
+    }
+
+    /// The rows' rect `view` less the scroll bar's track while the bar shows or `self.across` is set.
     pub(super) fn clear_of_bar(&self, view: Rect, thickness: f32, rtl: bool) -> Rect {
-        clear_of_bar(view, self.shows_bar(view), thickness, rtl)
+        clear_of_bar(view, self.across.is_some() || self.shows_bar(view), thickness, rtl)
     }
 
     /// The rows' offset is in the layout's coordinates: 0 puts the first row at the view's top. The scroll range runs
@@ -87,23 +125,61 @@ impl<'s, 'r, C: Collection> ItemsHooks<'s, 'r, C> {
         (self.max_offset(view) - least + f64::from(view), self.offset - least)
     }
 
-    /// The content extent and the lead room of `layout`: the room is the first row's height when the props ask for it
-    /// and the rows scroll.
-    pub(super) fn take_extent(&mut self, layout: &C::ItemLayout, lead_room: bool) {
-        let size = layout.content_size();
-        self.content = egui::Vec2::new(size.x as f32, size.y as f32);
-        let first = (lead_room && self.scrolls && !self.in_view && !self.source.is_empty() && layout.shown(0))
+    /// The content extent (the rows of `layout` and the body below them, `content_extent`) and the lead room: the room
+    /// is the first row's height when the props ask for it and the rows scroll.
+    pub(super) fn take_extent(&mut self, comp: &C, ctx: &Context, id: Id, layout: &C::ItemLayout) {
+        self.content = Self::content_extent(comp, ctx, id, layout);
+        let first = (comp.items().lead_room && self.scrolls && !self.in_view && !self.source.is_empty() && layout.shown(0))
             .then(|| layout.rect(0, ScrollPos::default()).height());
         self.lead_room = first.unwrap_or(0.0).max(0.0);
+        // Columns under a header share the width they are given, so their rows end at the view's end.
+        self.own_columns =
+            self.sheet && !self.header.has_columns() && (0..layout.column_count()).any(|column| layout.column_extent(column).is_some());
     }
 
-    /// How far the rows scroll sideways in a view `view` wide: nowhere in a view's body, as `max_offset`.
-    pub(super) fn max_offset_x(&self, view: f32) -> f64 {
-        if self.in_view { 0.0 } else { f64::from((self.content.x - view).max(0.0)) }
+    /// What the rows scroll over sideways in the rows' rect `view`: the width of their content, and the gutter of a docked
+    /// scroll bar that shows, which cuts the rows. Rows that fit the view have no such room, except in a sheet, where the
+    /// gutter cuts the last columns also when they end inside the view.
+    pub(super) fn extent_x(&self, view: Rect) -> f32 {
+        let content = self.content.x;
+        if !self.docked_bar {
+            return content;
+        }
+        let gutter = view.width() - self.clear_of_bar(view, bar_look(&self.scroll_look(), true).lane(), false).width();
+        let room = if self.own_columns { view.width() - gutter } else { view.width() };
+        if f64::from(content - room) > OVERFLOW_TOLERANCE { content + gutter } else { content }
     }
 
+    /// How far the rows scroll sideways in the rows' rect `view`: nowhere in a view's body, as `max_offset`.
+    pub(super) fn max_offset_x(&self, view: Rect) -> f64 {
+        if self.in_view { 0.0 } else { f64::from((self.extent_x(view) - view.width()).max(0.0)) }
+    }
+
+    /// The height of the first row that shows: the unit of a page and of the bands a drag scrolls at. Zero when no row
+    /// shows.
+    pub(super) fn first_row_height(&self, layout: &C::ItemLayout) -> f32 {
+        let len = self.source.len();
+        let height = |at: usize| if layout.shown(at) { layout.rect(at, ScrollPos::default()).height() } else { 0.0 };
+        if len == 0 {
+            return 0.0;
+        }
+        let first = height(0);
+        if first > 0.0 {
+            return first;
+        }
+        if layout.content_size().y <= 0.0 {
+            return 0.0;
+        }
+        // The layout finds the row at the top of the content without a visit to each hidden row before it. The point
+        // lies just inside that row: a hidden row can hold the top edge itself.
+        let top = Pos2::new(0.0, f32::MIN_POSITIVE);
+        let found = layout.hit(top, ScrollPos::default()).filter(|&at| at < len).map(height).filter(|&height| height > 0.0);
+        found.or_else(|| (1..len).map(height).find(|&height| height > 0.0)).unwrap_or(0.0)
+    }
+
+    /// The rows Page Up and Page Down move by in a view `view` high: one less than fit it, and at least one.
     pub(super) fn page_rows(&self, layout: &C::ItemLayout, view: f32) -> usize {
-        let row = if self.source.is_empty() { 0.0 } else { layout.rect(0, ScrollPos::default()).height() };
+        let row = self.first_row_height(layout);
         if row > 0.0 { ((view / row) as usize).saturating_sub(1).max(1) } else { 1 }
     }
 

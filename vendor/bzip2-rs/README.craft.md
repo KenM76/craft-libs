@@ -1,7 +1,11 @@
 # Craft bzip2-rs adapter
 
 Production modules are copied from crates.io `bzip2-rs` 0.1.2 (MIT OR Apache-2.0).
-`upstream-source.json` records the exact registry source hashes, before local edits.
+`SOURCE.json` records the hash of the `.crate` download and, for every file here except itself and this
+README, the hash in the package (`source_sha256`, `null` for a new file) and the hash here (`sha256`).
+The patched files are `Cargo.toml`, `rustfmt.toml`, `src/bitreader.rs`, `src/block/mod.rs`,
+`src/decoder/mod.rs`, `src/decoder/reader.rs` and `src/lib.rs`. `src/decoder/slice.rs` and the files
+in `tests/fixtures` are new.
 Both upstream licence texts and its README are retained. Upstream test sample files
 and development dependencies are not bundled. The block tests and executable low-level decoder example use original deterministic
 fixtures under `tests/fixtures`, with generation instructions and hashes there.
@@ -16,6 +20,7 @@ an already-borrowed input slice. It drives the existing block parser directly, a
 fit their nominal uncompressed size. It does not add a guessed expansion allowance.
 `decoder/mod.rs` reports EOF as soon as it consumes the stream footer and discards
 compressed bytes after each completed data block.
+`bitreader.rs` uses `u64::MAX` in place of the deprecated `u64::max_value()`.
 
 The adapter preserves the first-stream boundary and existing per-block CRC checks.
 Upstream's stream-footer combined CRC is read but not checked (`block/mod.rs`); this

@@ -1,7 +1,7 @@
 //! `TypeBar`: the type tool's options bar, the family, style, size, alignment, colour and panels buttons in one
 //! strip.
 
-use craft_behavior::{EditEvent, IconId, Preview};
+use craft_behavior::{EditEvent, EditEvents, IconId, Preview};
 use craft_theme::Srgba;
 use craft_ui::buttons::{IconButton, ToggleButton};
 use craft_ui::choice::Swatch;
@@ -28,6 +28,8 @@ use crate::ui::type_options::{TextAntiAlias, TextOrientation, TypeOptionWords};
 
 #[cfg(feature = "font-picker")]
 use crate::ui::character::FontPickerSource;
+#[cfg(feature = "font-picker")]
+use craft_font_manager::picker::FontPick;
 
 #[cfg(feature = "suite")]
 pub(crate) mod stories;
@@ -75,6 +77,13 @@ pub struct TypeBarOutput {
     pub preview_style: Option<String>,
     /// The family the pointer rested on in the open font list.
     pub rested_family: Option<String>,
+    /// The key of the host's font row picked in this pass (only with `font-picker`).
+    /// Such a row is no family, so [`Self::edits`] has no edit for it.
+    pub host_picked: Option<String>,
+    /// How the font picker picked the family or the host row of this pass: a row of the open list, a typed name, or a
+    /// step of the closed field. `None` in a pass without such a pick.
+    #[cfg(feature = "font-picker")]
+    pub family_picked_by: Option<FontPick>,
     /// The colour well was clicked.
     pub requests: HostRequests,
     /// A value typed into the size field outside its range was clamped to the nearest limit, in the pass it
@@ -83,8 +92,8 @@ pub struct TypeBarOutput {
     /// are the size field's own, in the unit the bar shows.
     pub size_out_of_range: Option<RangeAlert>,
     /// The size field took text with the other decimal mark ("12,5" where the decimal mark is the dot) and kept the
-    /// number in front of it, in the pass it committed: the host raises the invalid-entry alert (`Alert::restored`)
-    /// over the field's range, in the unit it shows.
+    /// number in front of it, in the pass it committed, or Enter over text that is no number ("abc") put the size
+    /// back, in a bar that shows points: the host raises the invalid-entry alert (`Alert::restored`) over the field's range, in the unit it shows.
     pub size_invalid_entry: Option<RangeAlert>,
     /// The Warp Text button was pressed.
     pub warp: bool,
@@ -104,7 +113,7 @@ impl Outcome for TypeBarOutput {
 /// the colour well, Warp Text and the panels button. Show it as children of the app's `Bar::new(label,
 /// BarKind::Options)`. The alignment buttons show the vertical glyphs when `orientation` is `Some(Vertical)`. The size
 /// changes when its typed or stepped text commits (Enter, Tab, a click elsewhere), not on each key; Escape puts the
-/// text back.
+/// text back. Enter over an emptied size takes the smallest one, with no report.
 #[must_use = "show the bar with `show`"]
 #[derive(craft_ui::contract::Pattern, craft_ui::contract::Props)]
 pub struct TypeBar<'a> {
@@ -208,7 +217,9 @@ impl<'a> TypeBar<'a> {
         let mut edits: Vec<EditEvent<TypeBarChange>> = Vec::new();
         let mut preview_family = Preview::Unchanged;
         let mut preview_style = None;
-        let mut rested_family = None;
+        let (mut rested_family, mut host_picked) = (None, None);
+        #[cfg(feature = "font-picker")]
+        let mut family_picked_by = None;
         let mut requests = HostRequests::new();
         let (mut warp, mut panels) = (false, false);
         let mut size_out_of_range = None;
@@ -234,6 +245,11 @@ impl<'a> TypeBar<'a> {
             preview_family = family.preview;
             preview_style = family.preview_style;
             rested_family = family.rested;
+            host_picked = family.host_picked;
+            #[cfg(feature = "font-picker")]
+            {
+                family_picked_by = family.picked_by;
+            }
             edits.extend(family.edits.into_iter().map(|event| event.map(TypeBarChange::Character)));
 
             // Once the style select has focus, the wheel leaves the style alone; the keys and the list still pick.
@@ -252,7 +268,7 @@ impl<'a> TypeBar<'a> {
             // it, in the unit the field shows (PhotoCraft #12053). The two counts are separate: the report's can be
             // higher (0.0833 px at 600 ppi), and must not lengthen every size the field paints.
             let side = mark(GlyphLabel::text("tT"), None, FieldLayout::Inside);
-            let decimals = fraction_decimals(&units, unit, BAR_SIZE_RANGE);
+            let decimals = fraction_decimals(&units, unit, BAR_SIZE_RANGE, character.size.map(f64::from));
             let report = report_decimals(&units, unit, BAR_SIZE_RANGE);
             let size = LengthRow {
                 label: bar_words.size.clone(),
@@ -264,6 +280,10 @@ impl<'a> TypeBar<'a> {
             };
             // The size changes when its typed or stepped text commits, not on each key.
             let (event, _, alerts) = lengths.row_with_alert(ui, size, decimals, report);
+            // Enter over an emptied size takes the smallest one, with no report (photocraft#28401). Leaving the field
+            // emptied keeps the size.
+            let smallest = alerts.emptied.then_some(*BAR_SIZE_RANGE.start());
+            let event: EditEvents<_> = event.into_iter().map(|event| event.map(|size| size.or(smallest))).collect();
             size_out_of_range = alerts.out_of_range;
             size_invalid_entry = alerts.invalid_entry;
             edits.extend(number_change(event, CharacterChange::Size).into_iter().map(|event| event.map(TypeBarChange::Character)));
@@ -303,6 +323,9 @@ impl<'a> TypeBar<'a> {
             preview_family,
             preview_style,
             rested_family,
+            host_picked,
+            #[cfg(feature = "font-picker")]
+            family_picked_by,
             requests,
             size_out_of_range,
             size_invalid_entry,
