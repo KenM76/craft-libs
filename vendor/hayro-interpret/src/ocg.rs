@@ -198,8 +198,9 @@ impl OcgState {
     }
 
     /// Craft patch (layer drawing rules): the expression that object `id` holds, one level
-    /// deeper than its parent; `None` when it is no array or is already being read. Each object
-    /// is read once per membership dictionary, however many expressions name it.
+    /// deeper than its parent; `None` when it is no array or is already being read. An object
+    /// that holds only a reference is the one it names. Each object is read once per membership
+    /// dictionary, however many expressions or aliases name it.
     fn referenced_expression(
         &self,
         id: ObjectIdentifier,
@@ -207,6 +208,8 @@ impl OcgState {
         depth: usize,
         referenced: &mut Expressions,
     ) -> Option<(bool, usize)> {
+        // Objects that hold only a reference stand for what they name: one object, read once.
+        let (id, nested) = xref.get_array_with_id(id)?;
         if let Some(&(value, levels)) = referenced.read.get(&id) {
             return (depth + 1 + levels <= MAX_VISIBILITY_EXPRESSION_DEPTH)
                 .then_some((value, levels));
@@ -214,7 +217,6 @@ impl OcgState {
         if referenced.open.contains(&id) {
             return None;
         }
-        let nested = xref.get::<Array<'_>>(id)?;
         referenced.open.push(id);
         let result = self.visibility_expression(&nested, xref, depth + 1, referenced)?;
         referenced.open.pop();

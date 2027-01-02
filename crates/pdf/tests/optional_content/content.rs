@@ -373,6 +373,33 @@ fn expressions_that_share_operands_are_each_read_once() {
     assert!(drawn(&Page::membership("/OCGs [5 0 R] /P /AnyOn /VE [/Or 9 0 R]").with(&objects).bytes()));
 }
 
+/// Objects that hold only a reference stand for the expression they name: a chain of levels, each
+/// with 8 aliases of the next, is evaluated as the expression at its end. That it is read once per
+/// array, not per alias, is pinned in `ocg.rs`.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn expressions_reached_through_aliases_are_each_read_once() {
+    const LEVELS: usize = 30;
+    const ALIASES: usize = 8;
+    let first = |level: usize| 9 + level * (ALIASES + 1);
+    let mut objects: Vec<String> = Vec::new();
+    for level in 0..LEVELS {
+        let operands: Vec<String> = (1..=ALIASES).map(|n| format!("{} 0 R", first(level) + n)).collect();
+        objects.push(format!("[/Or {}]", operands.join(" ")));
+        objects.extend((0..ALIASES).map(|_| format!("{} 0 R", first(level + 1))));
+    }
+    // The last aliases lead to an array that negates a group that is off: the expression shows.
+    objects.push("[/Not 5 0 R]".into());
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let page = |fallback: &str| drawn(&Page::membership(&format!("{fallback} /VE [/Or 9 0 R]")).with(&objects).bytes());
+    assert!(page("/OCGs [5 0 R] /P /AnyOn"), "the expression at the end decides over a fallback that hides");
+    // Aliases that lead back to themselves name no array: the expression is malformed.
+    let looped = ["[/Or 10 0 R]", "11 0 R", "10 0 R"];
+    let page = |fallback: &str| drawn(&Page::membership(&format!("{fallback} /VE [/Or 9 0 R]")).with(&looped).bytes());
+    assert!(!page("/OCGs [5 0 R] /P /AnyOn"), "a loop of aliases: the fallback hides");
+    assert!(page("/OCGs [6 0 R] /P /AnyOn"), "a loop of aliases: the fallback shows");
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn content_finds_its_group_through_the_page_properties() {
@@ -386,7 +413,7 @@ fn content_finds_its_group_through_the_page_properties() {
         ("a name the properties do not have shows it".into(), other_name, true),
         ("a page without properties shows it".into(), no_properties, true),
         ("a null entry shows it".into(), Page::named("null"), true),
-        ("a group that is not listed by any list shows it".into(), Page::named("8 0 R").with(&["<< /Type /OCG /Name (Loose) >>"]), true),
+        ("a group that is not listed by any list shows it".into(), Page::named("7 0 R").with(&["<< /Type /OCG /Name (Loose) >>"]), true),
         ("a group written directly has no reference to be off by".into(), Page::named("<< /Type /OCG /Name (Direct) >>"), true),
     ]);
 }

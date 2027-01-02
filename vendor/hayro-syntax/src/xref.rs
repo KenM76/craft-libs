@@ -814,11 +814,31 @@ impl XRef {
     where
         T: ObjectLike<'a>,
     {
+        self.get_at_end_of_references(id, ctx).map(|(_, object)| object)
+    }
+
+    /// Craft patch (layer drawing rules): like `get::<Array>`, and also the identifier of the
+    /// object that holds the array, where `id` may be one that holds only a reference. Two
+    /// identifiers that lead to one array give the same one. `None` as for `get`: a chain past
+    /// the hop limit or in a cycle is a missing object.
+    pub fn get_array_with_id(&self, id: ObjectIdentifier) -> Option<(ObjectIdentifier, Array<'_>)> {
+        let ctx = ReaderContext::new(self, false);
+        self.get_at_end_of_references(id, &ctx)
+    }
+
+    fn get_at_end_of_references<'a, T>(
+        &'a self,
+        id: ObjectIdentifier,
+        ctx: &ReaderContext<'a>,
+    ) -> Option<(ObjectIdentifier, T)>
+    where
+        T: ObjectLike<'a>,
+    {
         crate::cancel::check(ctx.control())?;
         let mut id = id;
         for _ in 0..=MAX_REFERENCE_HOPS {
             match self.fetch::<T>(id, ctx)? {
-                Fetched::Object(object) => return Some(object),
+                Fetched::Object(object) => return Some((id, object)),
                 Fetched::Reference(next) => id = next,
             }
         }

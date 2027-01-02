@@ -338,7 +338,7 @@
       "path": "src/xref.rs",
       "source_sha256": "51ffeeb7d4ac035bae2cd5ba9288c180088ae06cdcefe2b29dfeda560a793aa0",
       "source_git_blob": "20e33a410489d42e438a3f2b87d70c7bb8d66eae",
-      "sha256": "bcb643a364016cc922c764acda3b97b07a7db91709088a2fa1408aa8c7d87d16"
+      "sha256": "7e2b19e2b395223d5752d4936886af636cc55a94e5636eb97225fb12b509ddc1"
     },
     {
       "path": "src/decode_limits_tests.rs",
